@@ -151,9 +151,26 @@ class DocumentRAG:
                 return True
         return False
 
+    def _has_mtime_changed(self):
+        try:
+            for fname in os.listdir(self.docs_dir):
+                if fname.startswith("."):
+                    continue
+                if os.path.splitext(fname)[1].lower() not in (".pdf", ".txt", ".md", ".docx"):
+                    continue
+                fpath = os.path.join(self.docs_dir, fname)
+                if os.path.isfile(fpath):
+                    st = os.stat(fpath)
+                    if self.data["files"].get(fname) != f"{int(st.st_mtime)}:{st.st_size}":
+                        return True
+        except Exception:
+            pass
+        return False
+
     def search(self, query, top_k=3):
-        # Quick non-blocking check for new/changed files
-        self.reindex_changed()
+        # Never block search() with synchronous reindex — trigger background reindex if mtime changed
+        if self._has_mtime_changed():
+            self.reindex_async()
         q_toks = _tokenize(query)
         if not q_toks or not self.data.get("chunks"):
             return []

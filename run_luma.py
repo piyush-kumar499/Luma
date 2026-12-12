@@ -89,6 +89,19 @@ try:
     if "groq.com" in (os.getenv("BASE_URL") or "").lower() and not os.getenv("AISHA_MAX_TOKENS"):
         os.environ["AISHA_MAX_TOKENS"] = "500"
 
+    _ACTION_HINTS = {
+        "open", "close", "launch", "start", "kill", "minimize", "maximize", "focus",
+        "screen", "window", "app", "file", "folder", "desktop", "download", "document",
+        "read", "write", "copy", "move", "delete", "search", "find", "chrome", "youtube",
+        "spotify", "whatsapp", "email", "mail", "volume", "sound", "bright", "mute",
+        "lock", "sleep", "restart", "shutdown", "battery", "cpu", "ram", "process",
+        "clipboard", "hotkey", "shortcut", "timer", "alarm", "remind", "schedule",
+        "task", "note", "photo", "camera", "weather", "music", "song", "lyrics",
+        "ppt", "presentation", "excel", "spreadsheet", "url", "link", "news", "skill",
+        "खोल", "बंद", "फाइल", "फ़ाइल", "फोल्डर", "स्क्रीन", "आवाज", "आवाज़", "गाना",
+        "बजा", "चला", "दिखा", "देख", "ढूंढ", "सर्च", "मौसम", "अलार्म", "याद", "भेज",
+        "मिनिमाइज", "बनाओ", "बनाना", "लिखो", "पढ़", "चेक",
+    }
     _CORE_TOOLS = {
         "windows_action", "computer_control", "search_web",
     }
@@ -108,25 +121,27 @@ try:
     ]
 
     def _select_tools_for_messages(all_oai_tools, msgs):
-        text_parts = []
-        used_names = set(_CORE_TOOLS)
-        for m in (msgs or [])[-4:]:
+        used_names = set()
+        last_user = ""
+        for m in reversed(msgs or []):
+            if m.get("role") == "user" and isinstance(m.get("content"), str):
+                last_user = m["content"].lower()
+                break
+        for m in (msgs or [])[-2:]:
             c = m.get("content", "")
-            if isinstance(c, str):
-                text_parts.append(c.lower())
-            elif isinstance(c, list):
+            if isinstance(c, list):
                 for b in c:
-                    if isinstance(b, dict):
-                        if b.get("name"):
-                            used_names.add(b["name"])
-                        if isinstance(b.get("text"), str):
-                            text_parts.append(b["text"].lower())
-        blob = " ".join(text_parts)
+                    if isinstance(b, dict) and b.get("name"):
+                        used_names.add(b["name"])
+        # Problem 3: Normal chat with no PC/task keywords -> send NO tool schemas
+        if not used_names and not any(k in last_user for k in _ACTION_HINTS):
+            return []
+        used_names.update(_CORE_TOOLS)
         for kws, tools in _TOOL_GROUPS:
-            if any(k in blob for k in kws):
+            if any(k in last_user for k in kws):
                 used_names.update(tools)
         filtered = [t for t in all_oai_tools if t.get("function", {}).get("name") in used_names]
-        return filtered or all_oai_tools[:8]
+        return filtered or all_oai_tools[:3]
 
     class _DynamicToolProxy:
         def __init__(self, real_tools):
@@ -199,6 +214,12 @@ try:
             oai_messages.append({"role": role, "content": str(content) if not isinstance(content, str) else content})
 
         tools_param = self.tools.openai_definitions if hasattr(self.tools, "openai_definitions") else None
+        self._last_tools_sent = len(tools_param) if tools_param else 0
+        self._last_approx_tokens = (
+            len(str(system_prompt or ""))
+            + sum(len(str(m)) for m in oai_messages)
+            + (sum(len(str(t)) for t in tools_param) if tools_param else 0)
+        ) // 4
         extra_kwargs = {}
         model_l = (model or "").lower()
         base_l = str(getattr(client, "base_url", "")).lower()
@@ -241,10 +262,10 @@ try:
             if re.search(r"^\s*[\{\[]", s_clean):
                 return
             words = s_clean.strip().split()
+            is_first = (emitted_total == 0)
             should_emit = force or (
-                (len(words) >= 4 and re.search(r"[।.!?]\s*$", s_clean))
-                or (len(words) >= 7 and re.search(r"[,;—]\s*$", s_clean))
-                or len(words) >= 13
+                (len(words) >= (3 if is_first else 4) and re.search(r"[।.!?,;—]\s*$", s_clean))
+                or len(words) >= (6 if is_first else 11)
             )
             if should_emit and s_clean.strip():
                 chunk_txt = s_clean.strip()
@@ -370,65 +391,83 @@ try:
             kind = "api_error"
         return status, retry_after, kind, msg[:260]
 
+    # Problem 5: On 429, switch IMMEDIATELY to next healthy model; only wait if ALL are limited
     def _smart_create_message(self, system_prompt, messages):
         now_m = time.monotonic()
         ordered = self.get_ordered_endpoints()
-        # Put endpoints NOT in cooldown first; cooldown endpoints last
         active_eps = [e for e in ordered if getattr(e, "_cooldown_until", 0.0) <= now_m]
         cool_eps = [e for e in ordered if getattr(e, "_cooldown_until", 0.0) > now_m]
-        endpoints = active_eps + cool_eps
+        endpoints = active_eps if active_eps else cool_eps
         last_exc = None
         last_kind = "network"
+        min_retry = None
+
         for ep in endpoints:
-            for attempt in range(2):
+            try:
+                if ep.is_openai:
+                    res = self._call_openai_api(ep.client, ep.model_name, system_prompt, messages)
+                else:
+                    res = ep.client.messages.create(
+                        model=ep.model_name,
+                        max_tokens=self.max_tokens,
+                        system=system_prompt,
+                        messages=messages,
+                        tools=self.tools.definitions,
+                    )
+                ep.is_healthy = True
+                ep.error_count = 0
+                ep._cooldown_until = 0.0
+                self._last_error_kind = None
+                return res
+            except Exception as exc:
+                last_exc = exc
+                ep.error_count += 1
+                status, retry_after, kind, safe_msg = _parse_err_info(exc)
+                last_kind = kind
+                _log.error(
+                    f"LLM Error | provider={ep.provider} | model={ep.model_name} | "
+                    f"status={status} | retry_after={retry_after} | err={safe_msg}"
+                )
+                if kind == "invalid_key" or status in (404, 413):
+                    ep.is_healthy = False
+                    ep._cooldown_until = time.monotonic() + 300.0
+                elif status == 400 and "tool_use_failed" in safe_msg:
+                    # Immediate retry once without blacklisting
+                    try:
+                        return self._call_openai_api(ep.client, ep.model_name, system_prompt, messages)
+                    except Exception:
+                        pass
+                elif kind == "rate_limit":
+                    cd = min(max(retry_after or 12.0, 5.0), 300.0)
+                    ep._cooldown_until = time.monotonic() + cd
+                    if min_retry is None or cd < min_retry:
+                        min_retry = cd
+                elif kind in ("timeout", "network"):
+                    ep._cooldown_until = time.monotonic() + 5.0
+
+        # All models were limited: speak short filler so user isn't left in silence, wait briefly, retry best
+        if last_kind == "rate_limit" and endpoints:
+            cb = getattr(self, "_stream_chunk_cb", None)
+            if cb:
                 try:
-                    if ep.is_openai:
-                        res = self._call_openai_api(ep.client, ep.model_name, system_prompt, messages)
-                    else:
-                        res = ep.client.messages.create(
-                            model=ep.model_name,
-                            max_tokens=self.max_tokens,
-                            system=system_prompt,
-                            messages=messages,
-                            tools=self.tools.definitions,
-                        )
-                    ep.is_healthy = True
-                    ep.error_count = 0
-                    ep._cooldown_until = 0.0
+                    cb("एक मिनट।")
+                except Exception:
+                    pass
+            wait_s = min(max(min_retry or 3.0, 1.5), 8.0)
+            time.sleep(wait_s)
+            best = endpoints[-1]
+            try:
+                if best.is_openai:
+                    res = self._call_openai_api(best.client, best.model_name, system_prompt, messages)
+                    best._cooldown_until = 0.0
                     self._last_error_kind = None
                     return res
-                except Exception as exc:
-                    last_exc = exc
-                    ep.error_count += 1
-                    status, retry_after, kind, safe_msg = _parse_err_info(exc)
-                    last_kind = kind
-                    _log.error(
-                        f"LLM Error | provider={ep.provider} | model={ep.model_name} | "
-                        f"status={status} | retry_after={retry_after} | err={safe_msg}"
-                    )
-                    if kind == "invalid_key" or status in (404, 413):
-                        ep.is_healthy = False
-                        ep._cooldown_until = time.monotonic() + 300.0
-                        break
-                    if status == 400:
-                        # Do not blacklist model on transient tool_use_failed 400
-                        if "tool_use_failed" in safe_msg and attempt == 0:
-                            continue
-                        break
-                    if kind == "rate_limit":
-                        if retry_after and retry_after > 45.0:
-                            # Long daily TPD exhaustion: skip sleeping & move immediately to next healthy model
-                            ep._cooldown_until = time.monotonic() + min(retry_after, 300.0)
-                            break
-                        if attempt == 0:
-                            time.sleep(min(max((retry_after or 2.0) + 0.5, 1.0), 18.0))
-                            continue
-                        ep._cooldown_until = time.monotonic() + 15.0
-                        break
-                    if kind in ("timeout", "network") and attempt == 0:
-                        time.sleep(0.8)
-                        continue
-                    break
+            except Exception as exc2:
+                last_exc = exc2
+                status2, ra2, kind2, sm2 = _parse_err_info(exc2)
+                last_kind = kind2
+                _log.error(f"LLM Error | provider={best.provider} | model={best.model_name} | status={status2} | retry_after={ra2} | err={sm2}")
+
         self._last_error_kind = last_kind
         raise RuntimeError(f"All models failed ({last_kind}): {last_exc}")
 
@@ -547,23 +586,14 @@ try:
     )
     _ERR_PHRASES = ("connection nahi ban paaya", "limit लगी है", "API key invalid", "connection नहीं बन पा रहा")
 
+    # Problem 4: Do NOT duplicate recent turns in get_context_string (passed once as conversation_history)
     _orig_get_ctx = _mem.get_context_string
     def _rich_get_context_string(memory):
         base = _orig_get_ctx(memory)
-        extra = []
         sums = memory.get("conversation_summaries") or []
         if sums:
-            extra.append("Earlier summaries:\n" + "\n".join(sums[-2:]))
-        hist = memory.get("conversation_history") or []
-        if hist:
-            recent = [
-                f"- User: {h.get('user', '')[:90]} | Luma: {h.get('assistant', '')[:90]}"
-                for h in hist[-2:]
-                if h.get("user") and not any(ep in str(h.get("assistant", "")) for ep in _ERR_PHRASES)
-            ]
-            if recent:
-                extra.append("Recent turns:\n" + "\n".join(recent))
-        return (base + "\n" + "\n".join(extra)).strip() if extra else base
+            return (base + "\nEarlier summary: " + str(sums[-1])[:220]).strip()
+        return base
     _mem.get_context_string = _rich_get_context_string
 
     _orig_update_conv = _mem.update_from_conversation
@@ -666,7 +696,7 @@ _app.WAKE_WORDS = [
     "लूमा", "हे लूमा", "सुनो लूमा", "हेलो लूमा",
 ]
 _app.DEFAULT_SILENCE_THRESHOLD = 0.015
-_app.SILENCE_DURATION_LIMIT = 0.55
+_app.SILENCE_DURATION_LIMIT = 0.35  # Problem 1: fast 0.35s end-of-speech wait
 
 _LLM_LOCK = threading.Lock()
 _FREE_ELEVEN_VOICE = "cgSgspJ2msm6clMCkdW9"
@@ -689,76 +719,66 @@ def _luma_assistant_init(self, *args, **kwargs):
         pass
 _app.AishaAssistant.__init__ = _luma_assistant_init
 
-# Track live TTS RMS for echo-shielded barge-in
-_orig_play_bytes = _app.AishaAssistant._play_audio_bytes
+# Problem 2: Decode MP3 directly from memory (no temp file) + track live TTS RMS
 def _tracked_play_bytes(self, audio_bytes):
     import numpy as np, sounddevice as sd, soundfile as sf
     try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tf:
-            tf.write(audio_bytes)
-            tmp_path = tf.name
-        try:
-            data, sr = sf.read(tmp_path, dtype="float32")
-            if data.ndim > 1:
-                data = np.mean(data, axis=1)
-            sd.play(data, sr)
-            step = max(1, int(sr * 0.05))
-            idx = 0
-            while idx < len(data):
+        data, sr = sf.read(io.BytesIO(audio_bytes), dtype="float32")
+        if data.ndim > 1:
+            data = np.mean(data, axis=1)
+        sd.play(data, sr)
+        step = max(1, int(sr * 0.05))
+        idx = 0
+        while idx < len(data):
+            if getattr(self, "_interruption_requested", None) and self._interruption_requested.is_set():
+                sd.stop()
+                break
+            stream = sd.get_stream()
+            if not stream or not stream.active:
+                break
+            chunk = data[idx:idx + step]
+            rms = float(np.sqrt(np.mean(chunk ** 2))) if len(chunk) else 0.0
+            self._tts_rms = rms
+            try:
+                from aisha.ui.gui import SIGNALS
+                SIGNALS.audio_level.emit(min(1.0, rms * 5.0))
+            except Exception:
+                pass
+            idx += step
+            time.sleep(0.05)
+        else:
+            while True:
                 if getattr(self, "_interruption_requested", None) and self._interruption_requested.is_set():
                     sd.stop()
                     break
                 stream = sd.get_stream()
                 if not stream or not stream.active:
                     break
-                chunk = data[idx:idx + step]
-                rms = float(np.sqrt(np.mean(chunk ** 2))) if len(chunk) else 0.0
-                self._tts_rms = rms
-                try:
-                    from aisha.ui.gui import SIGNALS
-                    SIGNALS.audio_level.emit(min(1.0, rms * 5.0))
-                except Exception:
-                    pass
-                idx += step
-                time.sleep(0.05)
-            else:
-                while True:
-                    if getattr(self, "_interruption_requested", None) and self._interruption_requested.is_set():
-                        sd.stop()
-                        break
-                    stream = sd.get_stream()
-                    if not stream or not stream.active:
-                        break
-                    time.sleep(0.04)
-        finally:
-            self._tts_rms = 0.0
-            try:
-                from aisha.ui.gui import SIGNALS
-                SIGNALS.audio_level.emit(0.0)
-            except Exception:
-                pass
-            if os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except Exception:
-                    pass
+                time.sleep(0.04)
     except Exception:
+        pass
+    finally:
         self._tts_rms = 0.0
-        return _orig_play_bytes(self, audio_bytes)
+        try:
+            from aisha.ui.gui import SIGNALS
+            SIGNALS.audio_level.emit(0.0)
+        except Exception:
+            pass
 _app.AishaAssistant._play_audio_bytes = _tracked_play_bytes
 
-# Continuous listening + echo-shielded VAD barge-in
+# Problem 1 & 6: 100ms blocksize for exact 0.35s silence wait + barge-in while speaking OR thinking
 def _continuous_loop_with_barge_in(self, idle_timeout=600):
     import numpy as np, sounddevice as sd
     if idle_timeout == 30:
         idle_timeout = 600
     last_activity = time.monotonic()
+    vad_block = 1600  # 100ms at 16kHz
     while self.is_running:
         if time.monotonic() - last_activity > idle_timeout:
             break
         try:
             with sd.InputStream(
-                samplerate=_app.SAMPLE_RATE, channels=1, dtype="float32", blocksize=_app.CHUNK_SIZE
+                samplerate=_app.SAMPLE_RATE, channels=1, dtype="float32", blocksize=vad_block
             ) as stream:
                 while self.is_running:
                     if time.monotonic() - last_activity > idle_timeout:
@@ -766,12 +786,13 @@ def _continuous_loop_with_barge_in(self, idle_timeout=600):
                     if getattr(self, "listener_pause", None) and self.listener_pause.is_set():
                         time.sleep(0.1)
                         continue
-                    data, _ = stream.read(_app.CHUNK_SIZE)
+                    data, _ = stream.read(vad_block)
                     chunk = data.flatten()
                     rms = float(np.sqrt(np.mean(chunk ** 2)))
                     peak = float(np.max(np.abs(chunk)))
 
-                    if self.is_speaking:
+                    # Barge-in during BOTH speaking AND thinking (LLM generating)
+                    if self.is_speaking or getattr(self, "_is_thinking", False):
                         tts_rms = float(getattr(self, "_tts_rms", 0.0))
                         vad_thresh = max(self.silence_threshold * 2.4, tts_rms * 1.45, 0.032)
                         zcr = float(np.mean(np.abs(np.diff(np.signbit(chunk))))) if len(chunk) > 1 else 0.0
@@ -779,7 +800,7 @@ def _continuous_loop_with_barge_in(self, idle_timeout=600):
                             hits = getattr(self, "_vad_hits", 0) + 1
                             self._vad_hits = hits
                             self._barge_in_audio.append(chunk)
-                            if hits >= 2:
+                            if hits >= 3:  # ~300ms continuous real speech
                                 self._interruption_requested.set()
                                 try:
                                     sd.stop()
@@ -788,27 +809,33 @@ def _continuous_loop_with_barge_in(self, idle_timeout=600):
                                 audio_chunks = list(self._barge_in_audio)
                                 self._barge_in_audio = []
                                 self._vad_hits = 0
-                                while self.is_speaking:
+                                t_wait = time.monotonic()
+                                while (self.is_speaking or getattr(self, "_is_thinking", False)) and (time.monotonic() - t_wait) < 1.0:
                                     time.sleep(0.02)
                                 silent_chunks = 0
-                                max_chunks = int(_app.MAX_RECORD_SECONDS * _app.SAMPLE_RATE / _app.CHUNK_SIZE)
-                                max_silent = max(1, int(_app.SILENCE_DURATION_LIMIT * _app.SAMPLE_RATE / _app.CHUNK_SIZE))
+                                max_chunks = int(_app.MAX_RECORD_SECONDS * _app.SAMPLE_RATE / vad_block)
+                                max_silent = max(2, int(_app.SILENCE_DURATION_LIMIT * _app.SAMPLE_RATE / vad_block))
+                                t_sil = None
                                 while self.is_running and len(audio_chunks) < max_chunks:
-                                    d2, _ = stream.read(_app.CHUNK_SIZE)
+                                    d2, _ = stream.read(vad_block)
                                     c2 = d2.flatten()
                                     audio_chunks.append(c2)
                                     r2 = float(np.sqrt(np.mean(c2 ** 2)))
                                     if r2 < self.silence_threshold:
+                                        if t_sil is None:
+                                            t_sil = time.monotonic()
                                         silent_chunks += 1
                                         if silent_chunks >= max_silent:
                                             break
                                     else:
+                                        t_sil = None
                                         silent_chunks = 0
+                                self._last_silence_wait_ms = int((time.monotonic() - t_sil) * 1000) if t_sil else int(_app.SILENCE_DURATION_LIMIT * 1000)
                                 full_audio = np.concatenate(audio_chunks)
                                 text = self.transcribe_audio(full_audio)
                                 if text:
                                     last_activity = time.monotonic()
-                                    self.process_query(text)
+                                    threading.Thread(target=self.process_query, args=(text,), daemon=True, name="LumaQuery").start()
                                 break
                         else:
                             self._vad_hits = 0
@@ -826,27 +853,32 @@ def _continuous_loop_with_barge_in(self, idle_timeout=600):
                     if rms > self.silence_threshold:
                         audio_chunks = [chunk]
                         silent_chunks = 0
-                        max_chunks = int(_app.MAX_RECORD_SECONDS * _app.SAMPLE_RATE / _app.CHUNK_SIZE)
-                        max_silent = max(1, int(_app.SILENCE_DURATION_LIMIT * _app.SAMPLE_RATE / _app.CHUNK_SIZE))
+                        max_chunks = int(_app.MAX_RECORD_SECONDS * _app.SAMPLE_RATE / vad_block)
+                        max_silent = max(2, int(_app.SILENCE_DURATION_LIMIT * _app.SAMPLE_RATE / vad_block))
+                        t_sil = None
                         while self.is_running and len(audio_chunks) < max_chunks:
-                            if self.is_speaking:
+                            if self.is_speaking or getattr(self, "_is_thinking", False):
                                 break
-                            d2, _ = stream.read(_app.CHUNK_SIZE)
+                            d2, _ = stream.read(vad_block)
                             c2 = d2.flatten()
                             audio_chunks.append(c2)
                             r2 = float(np.sqrt(np.mean(c2 ** 2)))
                             if r2 < self.silence_threshold:
+                                if t_sil is None:
+                                    t_sil = time.monotonic()
                                 silent_chunks += 1
                                 if silent_chunks >= max_silent:
                                     break
                             else:
+                                t_sil = None
                                 silent_chunks = 0
-                        if not self.is_speaking and len(audio_chunks) >= 2:
+                        if not self.is_speaking and len(audio_chunks) >= 3:
+                            self._last_silence_wait_ms = int((time.monotonic() - t_sil) * 1000) if t_sil else int(_app.SILENCE_DURATION_LIMIT * 1000)
                             full_audio = np.concatenate(audio_chunks)
                             text = self.transcribe_audio(full_audio)
                             if text:
                                 last_activity = time.monotonic()
-                                self.process_query(text)
+                                threading.Thread(target=self.process_query, args=(text,), daemon=True, name="LumaQuery").start()
         except Exception as e:
             _app.log.error(f"Audio stream error in conversation loop: {e}")
             time.sleep(0.8)
@@ -1022,19 +1054,21 @@ def _serialized_process_query(self, query):
         return
 
     with _LLM_LOCK:
-        if len(self.session_history) > 4:
-            self.session_history = self.session_history[-4:]
+        if len(self.session_history) > 3:
+            self.session_history = self.session_history[-3:]
 
         ctx = _mem.get_context_string(self.memory) if hasattr(_mem, "get_context_string") else ""
+        # Problem 4: Only load skills line when a skill might match (not on every chat turn)
         skill_ctx = ""
         if _SKILLS_MGR:
-            sk_line = _SKILLS_MGR.get_summary_line()
             sk_name, sk_body = _SKILLS_MGR.match_and_load(q)
             if sk_body:
                 _app.log.info(f"Skill matched: {sk_name}")
                 skill_ctx = f"\n<active_skill name='{sk_name}'>\n{sk_body}\n</active_skill>"
-            elif sk_line:
-                skill_ctx = f"\n{sk_line}"
+            elif any(k in q.lower() for k in ("skill", "study", "cleanup", "summary", "briefing")):
+                sk_line = _SKILLS_MGR.get_summary_line()
+                if sk_line:
+                    skill_ctx = f"\n{sk_line}"
 
         doc_ctx = ""
         if _DOC_RAG and _DOC_RAG.is_doc_query(q):
@@ -1131,12 +1165,14 @@ def _serialized_process_query(self, query):
                 SIGNALS.state_changed.emit("thinking")
             except Exception:
                 pass
+            self._is_thinking = True
             self.agent._stream_chunk_cb = _on_chunk
             self.agent._stream_interrupt_ev = self._interruption_requested
             self.agent._stream_spoken_chars = 0
-            reply = self.agent.run_task(q, system_prompt=sys_p, conversation_history=self.session_history[-2:])
+            reply = self.agent.run_task(q, system_prompt=sys_p, conversation_history=self.session_history[-3:])
             reply = _app.strip_leading_interjection(_app.fix_hindi_grammar(_app.strip_llm_garbage(str(reply or ""))))
         finally:
+            self._is_thinking = False
             self.agent._stream_chunk_cb = None
             self.agent._stream_interrupt_ev = None
             chunk_q.put(None)
@@ -1146,7 +1182,15 @@ def _serialized_process_query(self, query):
         total_ms = int((time.monotonic() - t_start) * 1000)
         ttft_ms = getattr(self.agent, "_stream_ttft_ms", None)
         ttfa_ms = self._stream_ttfa_ms
-        _app.log.info(f"Stream Timings | ttft_ms={ttft_ms} | ttfa_ms={ttfa_ms} | total_ms={total_ms}")
+        sil_ms = getattr(self, "_last_silence_wait_ms", 350)
+        stt_ms = getattr(self, "_last_stt_ms", 0)
+        tools_sent = getattr(self.agent, "_last_tools_sent", 0)
+        approx_tok = getattr(self.agent, "_last_approx_tokens", 0)
+        _app.log.info(
+            f"Turn Timings | silence_wait_ms={sil_ms} | stt_ms={stt_ms} | "
+            f"ttft_ms={ttft_ms} | ttfa_ms={ttfa_ms} | total_ms={total_ms} | "
+            f"tools_sent={tools_sent} | approx_tokens={approx_tok}"
+        )
 
         # If interrupted, clear any leftover queued items and do not resume
         if self._interruption_requested.is_set():
@@ -1222,7 +1266,9 @@ def _accurate_transcribe(self, audio_data):
         if txt.strip("।.,!? ").lower() in _TINY_FILLERS and not self.agent.has_pending_confirmation:
             return ""
         try:
-            _app.log_latency("STT/ElevenLabs-Scribe", (time.monotonic() - t0) * 1000, chars=len(txt))
+            stt_ms = int((time.monotonic() - t0) * 1000)
+            self._last_stt_ms = stt_ms
+            _app.log_latency("STT/ElevenLabs-Scribe", stt_ms, chars=len(txt))
         except Exception:
             pass
         return txt
@@ -1258,14 +1304,22 @@ def _sapi_speak(text):
     except Exception:
         pass
 
+_TTS_CACHE = {}
 _orig_synth = _app.AishaAssistant._synthesize_elevenlabs_audio
 def _safe_synth(self, *args, **kwargs):
+    txt_key = str(args[0] if args else kwargs.get("text_chunk", "")).strip()
+    if txt_key in _TTS_CACHE:
+        return _TTS_CACHE[txt_key]
     if getattr(self, "_eleven_tts_disabled", False):
         self._tts_failed_this_turn = True
         return None
     try:
         audio = _orig_synth(self, *args, **kwargs)
         if audio:
+            if len(txt_key) <= 60:
+                if len(_TTS_CACHE) >= 32:
+                    _TTS_CACHE.pop(next(iter(_TTS_CACHE)))
+                _TTS_CACHE[txt_key] = audio
             return audio
     except Exception:
         pass

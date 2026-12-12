@@ -1,0 +1,23 @@
+# Secrets & local runtime state (NEVER commit)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+memory.json
+macros.json
+logs/
+.assistant_data/
+documents/
+
+# Packaged binaries & runtime libraries (too large for GitHub)
+_internal/
+*.exe
+*.dll
+*.pyd
+*.bak
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo

@@ -326,7 +326,7 @@ try:
                     else:
                         continue
                 speak_buf += tok
-                if re.search(r"[।.!?,;—\n]\s*$", speak_buf) or len(speak_buf.split()) >= 13:
+                if re.search(r"[।.!?,;—\n]\s*$", speak_buf) or len(speak_buf.split()) >= (6 if emitted_total == 0 else 11):
                     _flush_speakable(force=False)
 
         if not has_tool_call and not (interrupt_ev and interrupt_ev.is_set()):
@@ -719,23 +719,35 @@ def _luma_assistant_init(self, *args, **kwargs):
         pass
 _app.AishaAssistant.__init__ = _luma_assistant_init
 
-# Problem 2: Decode MP3 directly from memory (no temp file) + track live TTS RMS
+# Problem 2: Decode MP3 from memory with explicit format="MP3", duration-tracked playback, never mute
+_orig_play_bytes = _app.AishaAssistant._play_audio_bytes
 def _tracked_play_bytes(self, audio_bytes):
+    import traceback
     import numpy as np, sounddevice as sd, soundfile as sf
+    if not audio_bytes:
+        return False
     try:
-        data, sr = sf.read(io.BytesIO(audio_bytes), dtype="float32")
+        try:
+            data, sr = sf.read(io.BytesIO(audio_bytes), dtype="float32", format="MP3")
+        except Exception:
+            data, sr = sf.read(io.BytesIO(audio_bytes), dtype="float32")
         if data.ndim > 1:
             data = np.mean(data, axis=1)
+        _app.log.info(f"TTS decode ok: bytes={len(audio_bytes)} samples={len(data)} sr={sr}")
         sd.play(data, sr)
+        _app.log.info("TTS playback started")
+        total_dur = len(data) / float(sr) if sr else 0.0
+        t_play = time.monotonic()
         step = max(1, int(sr * 0.05))
-        idx = 0
-        while idx < len(data):
+        while True:
             if getattr(self, "_interruption_requested", None) and self._interruption_requested.is_set():
                 sd.stop()
+                _app.log.info("TTS playback interrupted")
                 break
-            stream = sd.get_stream()
-            if not stream or not stream.active:
+            elapsed = time.monotonic() - t_play
+            if elapsed >= total_dur + 0.08:
                 break
+            idx = min(len(data), int(elapsed * sr))
             chunk = data[idx:idx + step]
             rms = float(np.sqrt(np.mean(chunk ** 2))) if len(chunk) else 0.0
             self._tts_rms = rms
@@ -744,19 +756,18 @@ def _tracked_play_bytes(self, audio_bytes):
                 SIGNALS.audio_level.emit(min(1.0, rms * 5.0))
             except Exception:
                 pass
-            idx += step
-            time.sleep(0.05)
-        else:
-            while True:
-                if getattr(self, "_interruption_requested", None) and self._interruption_requested.is_set():
-                    sd.stop()
-                    break
-                stream = sd.get_stream()
-                if not stream or not stream.active:
-                    break
-                time.sleep(0.04)
+            time.sleep(0.04)
+        _app.log.info("TTS playback finished")
+        return True
     except Exception:
-        pass
+        _app.log.error(f"TTS in-memory playback error:\n{traceback.format_exc()}")
+        try:
+            _app.log.info("TTS falling back to _orig_play_bytes")
+            _orig_play_bytes(self, audio_bytes)
+            return True
+        except Exception:
+            _app.log.error(f"TTS _orig_play_bytes fallback error:\n{traceback.format_exc()}")
+            return False
     finally:
         self._tts_rms = 0.0
         try:
@@ -1115,6 +1126,7 @@ def _serialized_process_query(self, query):
                 if self._interruption_requested.is_set():
                     continue
                 audio = self._synthesize_elevenlabs_audio(item, voice_preset=preset)
+                _app.log.info(f"TTS chunk synthesized: chars={len(item)} bytes={len(audio) if audio else 0}")
                 audio_q.put((item, audio))
 
         def _play_worker():
@@ -1134,9 +1146,11 @@ def _serialized_process_query(self, query):
                     txt_c, audio = item
                     if self._stream_ttfa_ms is None:
                         self._stream_ttfa_ms = int((time.monotonic() - t_start) * 1000)
+                    played = False
                     if audio:
-                        self._play_audio_bytes(audio)
-                    else:
+                        played = bool(self._play_audio_bytes(audio))
+                    if not played:
+                        _app.log.info(f"TTS using SAPI fallback for chunk ({len(txt_c)} chars)")
                         _sapi_speak(txt_c)
             finally:
                 self.is_speaking = False
@@ -1154,6 +1168,7 @@ def _serialized_process_query(self, query):
         def _on_chunk(chunk_txt):
             if self._interruption_requested.is_set():
                 return
+            _app.log.info(f"TTS chunk queued: chars={len(chunk_txt)}")
             streamed_chunks.append(chunk_txt)
             chunk_q.put(chunk_txt)
 

@@ -677,6 +677,10 @@ try:
 except Exception:
     pass
 
+_USE_ELEVENLABS = (os.getenv("USE_ELEVENLABS", "0").strip() == "1")
+if not _USE_ELEVENLABS and not (os.environ.get("ELEVEN_LAB") or "").strip():
+    os.environ["ELEVEN_LAB"] = "local-sherpa-onnx"
+
 import aisha.app as _app
 try:
     _app.mem = _mem
@@ -701,14 +705,35 @@ _app.SILENCE_DURATION_LIMIT = 0.35  # Problem 1: fast 0.35s end-of-speech wait
 _LLM_LOCK = threading.Lock()
 _FREE_ELEVEN_VOICE = "cgSgspJ2msm6clMCkdW9"
 
+_USE_ELEVENLABS = (os.getenv("USE_ELEVENLABS", "0").strip() == "1")
+_LOCAL_VOICE = None
+if not _USE_ELEVENLABS:
+    try:
+        from luma_addons.local_voice import LocalVoiceEngine
+        _LOCAL_VOICE = LocalVoiceEngine(_ROOT_DIR, _log)
+    except Exception as _lv_err:
+        _log.error(f"LocalVoiceEngine init failed: {_lv_err}")
+
 _orig_assistant_init = _app.AishaAssistant.__init__
 def _luma_assistant_init(self, *args, **kwargs):
-    _orig_assistant_init(self, *args, **kwargs)
+    _injected_dummy_eleven = False
+    if not _USE_ELEVENLABS and not (os.environ.get("ELEVEN_LAB") or "").strip():
+        os.environ["ELEVEN_LAB"] = "local-sherpa-onnx"
+        _injected_dummy_eleven = True
+    try:
+        _orig_assistant_init(self, *args, **kwargs)
+    finally:
+        if _injected_dummy_eleven:
+            os.environ.pop("ELEVEN_LAB", None)
     self._tts_rms = 0.0
     self._barge_in_audio = []
     self._last_query_text = ""
     self._last_query_ts = 0.0
-    self._eleven_tts_disabled = False
+    self._eleven_tts_disabled = not _USE_ELEVENLABS
+    self._local_voice = _LOCAL_VOICE
+    if not _USE_ELEVENLABS:
+        # ElevenLabs disabled by default — local sherpa-onnx handles STT & TTS
+        self.eleven_client = None
     try:
         hist = (self.memory or {}).get("conversation_history") or []
         for h in hist[-2:]:
@@ -719,7 +744,51 @@ def _luma_assistant_init(self, *args, **kwargs):
         pass
 _app.AishaAssistant.__init__ = _luma_assistant_init
 
-# Problem 2: Decode MP3 from memory with explicit format="MP3", duration-tracked playback, never mute
+def _play_pcm_samples(self, data, sr):
+    import traceback
+    import numpy as np, sounddevice as sd
+    if data is None or len(data) == 0:
+        return False
+    try:
+        if data.ndim > 1:
+            data = np.mean(data, axis=1)
+        sd.play(data, sr)
+        _app.log.info(f"TTS playback started (samples={len(data)}, sr={sr})")
+        total_dur = len(data) / float(sr) if sr else 0.0
+        t_play = time.monotonic()
+        step = max(1, int(sr * 0.05))
+        while True:
+            if getattr(self, "_interruption_requested", None) and self._interruption_requested.is_set():
+                sd.stop()
+                _app.log.info("TTS playback interrupted")
+                break
+            elapsed = time.monotonic() - t_play
+            if elapsed >= total_dur + 0.08:
+                break
+            idx = min(len(data), int(elapsed * sr))
+            chunk = data[idx:idx + step]
+            rms = float(np.sqrt(np.mean(chunk ** 2))) if len(chunk) else 0.0
+            self._tts_rms = rms
+            try:
+                from aisha.ui.gui import SIGNALS
+                SIGNALS.audio_level.emit(min(1.0, rms * 5.0))
+            except Exception:
+                pass
+            time.sleep(0.04)
+        _app.log.info("TTS playback finished")
+        return True
+    except Exception:
+        _app.log.error(f"TTS PCM playback error:\n{traceback.format_exc()}")
+        return False
+    finally:
+        self._tts_rms = 0.0
+        try:
+            from aisha.ui.gui import SIGNALS
+            SIGNALS.audio_level.emit(0.0)
+        except Exception:
+            pass
+
+_app.AishaAssistant._play_pcm_samples = _play_pcm_samples
 _orig_play_bytes = _app.AishaAssistant._play_audio_bytes
 def _tracked_play_bytes(self, audio_bytes):
     import traceback
@@ -1105,8 +1174,8 @@ def _serialized_process_query(self, query):
                     pass
             return
 
-        # True streaming path: speak chunks as LLM tokens arrive
-        if getattr(self, "text_only", False) or not getattr(self, "eleven_client", None):
+        # True streaming path: speak chunks as LLM tokens arrive (local sherpa-onnx TTS or optional ElevenLabs)
+        if getattr(self, "text_only", False) or (not getattr(self, "_local_voice", None) and not getattr(self, "eleven_client", None)):
             return _orig_process_query(self, q)
 
         t_start = time.monotonic()
@@ -1117,17 +1186,36 @@ def _serialized_process_query(self, query):
         streamed_chunks = []
 
         def _synth_worker():
-            preset = self._get_voice_preset(q) if hasattr(self, "_get_voice_preset") else None
-            while True:
-                item = chunk_q.get()
-                if item is None:
-                    audio_q.put(None)
-                    break
-                if self._interruption_requested.is_set():
-                    continue
-                audio = self._synthesize_elevenlabs_audio(item, voice_preset=preset)
-                _app.log.info(f"TTS chunk synthesized: chars={len(item)} bytes={len(audio) if audio else 0}")
-                audio_q.put((item, audio))
+            preset = None
+            if _USE_ELEVENLABS and hasattr(self, "_get_voice_preset"):
+                try:
+                    preset = self._get_voice_preset(q)
+                except Exception:
+                    preset = None
+            try:
+                while True:
+                    item = chunk_q.get()
+                    if item is None:
+                        break
+                    if self._interruption_requested.is_set():
+                        continue
+                    if getattr(self, "_local_voice", None) and not _USE_ELEVENLABS:
+                        try:
+                            clean_c = _app.clean_text_for_speech(item).strip()
+                            samples, sr, syn_ms = self._local_voice.synthesize(clean_c, speed=1.05)
+                            _app.log.info(f"TTS local synth: chars={len(clean_c)} samples={len(samples) if samples is not None else 0} ms={syn_ms}")
+                            audio_q.put((item, ("pcm", samples, sr) if samples is not None and len(samples) > 0 else None))
+                        except Exception as _se:
+                            _app.log.error(f"Local TTS synth error: {_se}")
+                            audio_q.put((item, None))
+                    else:
+                        audio = self._synthesize_elevenlabs_audio(item, voice_preset=preset)
+                        _app.log.info(f"TTS chunk synthesized: chars={len(item)} bytes={len(audio) if audio else 0}")
+                        audio_q.put((item, ("mp3", audio) if audio else None))
+            except Exception as _sw_err:
+                _app.log.error(f"LumaStreamSynth worker error: {_sw_err}")
+            finally:
+                audio_q.put(None)
 
         def _play_worker():
             self.is_speaking = True
@@ -1143,12 +1231,15 @@ def _serialized_process_query(self, query):
                         break
                     if self._interruption_requested.is_set():
                         continue
-                    txt_c, audio = item
+                    txt_c, payload = item
                     if self._stream_ttfa_ms is None:
                         self._stream_ttfa_ms = int((time.monotonic() - t_start) * 1000)
                     played = False
-                    if audio:
-                        played = bool(self._play_audio_bytes(audio))
+                    if payload:
+                        if payload[0] == "pcm":
+                            played = bool(self._play_pcm_samples(payload[1], payload[2]))
+                        else:
+                            played = bool(self._play_audio_bytes(payload[1]))
                     if not played:
                         _app.log.info(f"TTS using SAPI fallback for chunk ({len(txt_c)} chars)")
                         _sapi_speak(txt_c)
@@ -1248,30 +1339,39 @@ _TINY_FILLERS = {"हम्म", "हम", "अ", "उम", "hmm", "hm", "uh", "
 def _accurate_transcribe(self, audio_data):
     try:
         import numpy as np
-        import soundfile as sf
-        if audio_data is None or len(audio_data) < int(_app.SAMPLE_RATE * 0.45):
+        if audio_data is None or len(audio_data) < int(_app.SAMPLE_RATE * 0.40):
             return ""
         arr = np.asarray(audio_data, dtype=np.float32).flatten()
         peak = float(np.max(np.abs(arr)))
         rms = float(np.sqrt(np.mean(arr ** 2)))
         if peak < 0.03 or rms < getattr(self, "silence_threshold", 0.015) * 0.8:
             return ""
-        if not getattr(self, "eleven_client", None):
-            return ""
         if 0.03 <= peak < 0.6:
             arr = np.clip(arr * (0.75 / peak), -1.0, 1.0)
-        buf = io.BytesIO()
-        sf.write(buf, arr, _app.SAMPLE_RATE, format="WAV", subtype="PCM_16")
-        buf.seek(0)
-        t0 = time.monotonic()
-        resp = self.eleven_client.speech_to_text.convert(
-            file=buf,
-            model_id="scribe_v1",
-            language_code="hin",
-            tag_audio_events=False,
-            keyterms=["Luma", "YouTube", "Chrome", "WhatsApp", "VS Code", "Open Code"],
-        )
-        txt = (getattr(resp, "text", None) or "").strip()
+
+        txt = ""
+        stt_ms = 0
+        if getattr(self, "_local_voice", None) and not _USE_ELEVENLABS:
+            txt, stt_ms = self._local_voice.transcribe(arr, _app.SAMPLE_RATE)
+        elif getattr(self, "eleven_client", None):
+            import soundfile as sf
+            buf = io.BytesIO()
+            sf.write(buf, arr, _app.SAMPLE_RATE, format="WAV", subtype="PCM_16")
+            buf.seek(0)
+            t0 = time.monotonic()
+            resp = self.eleven_client.speech_to_text.convert(
+                file=buf,
+                model_id="scribe_v1",
+                language_code="hin",
+                tag_audio_events=False,
+                keyterms=["Luma", "YouTube", "Chrome", "WhatsApp", "VS Code", "Open Code"],
+            )
+            txt = (getattr(resp, "text", None) or "").strip()
+            stt_ms = int((time.monotonic() - t0) * 1000)
+        else:
+            _app.log.error("STT error: neither local sherpa-onnx nor ElevenLabs is available")
+            return ""
+
         txt = re.sub(r"\[.*?\]|\(.*?\)", "", txt).strip()
         if not txt or _NOISE_SCRIPT_RE.search(txt):
             return ""
@@ -1280,18 +1380,14 @@ def _accurate_transcribe(self, audio_data):
             return ""
         if txt.strip("।.,!? ").lower() in _TINY_FILLERS and not self.agent.has_pending_confirmation:
             return ""
+        self._last_stt_ms = stt_ms
         try:
-            stt_ms = int((time.monotonic() - t0) * 1000)
-            self._last_stt_ms = stt_ms
-            _app.log_latency("STT/ElevenLabs-Scribe", stt_ms, chars=len(txt))
+            _app.log_latency("STT/sherpa-onnx" if not _USE_ELEVENLABS else "STT/ElevenLabs-Scribe", stt_ms, chars=len(txt))
         except Exception:
             pass
         return txt
     except Exception as e:
-        try:
-            _app.log.debug(f"STT error: {e}")
-        except Exception:
-            pass
+        _app.log.error(f"STT error: {e}")
         return ""
 
 _app.AishaAssistant.transcribe_audio = _accurate_transcribe
@@ -1355,6 +1451,44 @@ _app.AishaAssistant._synthesize_elevenlabs_audio = _safe_synth
 
 _orig_speak = _app.AishaAssistant.speak
 def _speak_with_fallback(self, text):
+    if getattr(self, "text_only", False):
+        return _orig_speak(self, text)
+    if getattr(self, "_local_voice", None) and not _USE_ELEVENLABS:
+        # Local sherpa-onnx speak() path (used for greetings, fast commands, and non-streamed replies)
+        clean = _app.clean_text_for_speech(str(text or "")).strip()
+        if not clean:
+            return
+        _app.log.info(f"SPEAK: {clean}")
+        try:
+            from aisha.ui.gui import SIGNALS
+            SIGNALS.state_changed.emit("speaking")
+            SIGNALS.aisha_reply.emit(clean)
+        except Exception:
+            pass
+        self.is_speaking = True
+        self._interruption_requested.clear()
+        try:
+            for chunk in _app.split_into_speech_sentences(clean):
+                if self._interruption_requested.is_set():
+                    break
+                played = False
+                try:
+                    samples, sr, syn_ms = self._local_voice.synthesize(chunk, speed=1.05)
+                    _app.log.info(f"TTS local synth: chars={len(chunk)} samples={len(samples) if samples is not None else 0} ms={syn_ms}")
+                    if samples is not None and len(samples) > 0:
+                        played = bool(self._play_pcm_samples(samples, sr))
+                except Exception as _se:
+                    _app.log.error(f"Local TTS error: {_se}")
+                if not played and not self._interruption_requested.is_set():
+                    _sapi_speak(chunk)
+        finally:
+            self.is_speaking = False
+            try:
+                from aisha.ui.gui import SIGNALS
+                SIGNALS.state_changed.emit("listening")
+            except Exception:
+                pass
+        return
     self._tts_failed_this_turn = False
     _orig_speak(self, text)
     if not getattr(self, "text_only", False) and (
@@ -1364,5 +1498,8 @@ def _speak_with_fallback(self, text):
 _app.AishaAssistant.speak = _speak_with_fallback
 
 if __name__ == "__main__":
-    _log.info(f"TTS active voice: {_app.VOICE_ID} (model: {_app.MODEL_ID})")
+    if _USE_ELEVENLABS:
+        _log.info(f"TTS active voice: {_app.VOICE_ID} (model: {_app.MODEL_ID})")
+    else:
+        _log.info("TTS active voice: Local sherpa-onnx (hi_IN-priyamvada-medium)")
     _app.main()

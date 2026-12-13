@@ -1,0 +1,8 @@
+sherpa-onnx==1.13.8
+numpy
+sounddevice
+soundfile
+openai
+python-docx
+Pillow
+python-dotenv

@@ -10,8 +10,9 @@ logs/
 .assistant_data/
 documents/
 
-# Packaged binaries & runtime libraries (too large for GitHub)
+# Packaged binaries, local models & runtime libraries (too large for GitHub; run setup_models.py)
 _internal/
+models/
 *.exe
 *.dll
 *.pyd

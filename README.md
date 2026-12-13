@@ -14,6 +14,11 @@ Luma is a lightweight, Hindi/Hinglish + English Windows desktop voice assistant 
 - `assets/` — Live2D avatar (`hiyori`) & bundled fonts
 
 ## Setup
-1. Copy `.env.example` to `.env` and add your `TOKEN` (Groq) and `ELEVEN_LAB` (ElevenLabs) keys.
-2. Place any personal PDF/TXT/MD/DOCX files in `documents/` for local Q&A.
-3. Add custom skills as `.md` files in `skills/`.
+1. Install dependencies: `pip install -r requirements.txt`
+2. Download local Hindi STT (`IndicConformer int8`) and Hindi female TTS (`Priyamvada hi_IN`) models:
+   ```bash
+   python setup_models.py
+   ```
+3. Copy `.env.example` to `.env` and add **only** your Groq `TOKEN` (from https://groq.com). Voice runs 100% locally via `sherpa-onnx` with no API key needed.
+4. Place any personal PDF/TXT/MD/DOCX files in `documents/` for local Q&A.
+5. Add custom skills as `.md` files in `skills/`.
